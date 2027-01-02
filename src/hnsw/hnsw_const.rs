@@ -322,6 +322,30 @@ where
         &mut dest[..found]
     }
 
+    #[inline(always)]
+    fn consider_candidate(
+        searcher: &mut Searcher<Met::Unit>,
+        neighbor: usize,
+        distance: Met::Unit,
+        cap: usize,
+    ) {
+        if searcher.nearest.len() == cap && distance >= searcher.nearest[cap - 1].distance {
+            return;
+        }
+        let pos = searcher.nearest.partition_point(|n| n.distance <= distance);
+        if pos != cap {
+            if searcher.nearest.len() == cap {
+                searcher.nearest.pop();
+            }
+            let candidate = Neighbor {
+                index: neighbor,
+                distance,
+            };
+            searcher.nearest.insert(pos, candidate);
+            searcher.candidates.push(candidate);
+        }
+    }
+
     /// Greedily finds the approximate nearest neighbors to `q` in a non-zero layer.
     /// This corresponds to Algorithm 2 in the paper.
     fn search_single_layer(
@@ -331,39 +355,67 @@ where
         layer: Layer<&[Node<M>]>,
         cap: usize,
     ) {
-        while let Some(Neighbor { index, .. }) = searcher.candidates.pop() {
-            for neighbor in match layer {
-                Layer::NonZero(layer) => layer[index as usize].get_neighbors(),
-                Layer::Zero => self.zero[index as usize].get_neighbors(),
-            } {
-                let node_to_visit = match layer {
-                    Layer::NonZero(layer) => layer[neighbor as usize].zero_node,
-                    Layer::Zero => neighbor,
-                };
-
-                // Don't visit previously visited things. We use the zero node to allow reusing the seen filter
-                // across all layers since zero nodes are consistent among all layers.
-                // TODO: Use Cuckoo Filter or Bloom Filter to speed this up/take less memory.
-                if searcher.seen.insert(node_to_visit) {
-                    // Compute the distance of this neighbor.
-                    let distance = self
-                        .metric
-                        .distance(q, &self.features[node_to_visit as usize]);
-                    // Attempt to insert into nearest queue.
-                    let pos = searcher.nearest.partition_point(|n| n.distance <= distance);
-                    if pos != cap {
-                        // It was successful. Now we need to know if its full.
-                        if searcher.nearest.len() == cap {
-                            // In this case remove the worst item.
-                            searcher.nearest.pop();
+        if cap == 1 && searcher.nearest.len() == 1 {
+            let mut best = searcher.nearest[0];
+            match layer {
+                Layer::Zero => {
+                    while let Some(Neighbor { index, .. }) = searcher.candidates.pop() {
+                        for neighbor in self.zero[index].get_neighbors() {
+                            if searcher.seen.insert(neighbor) {
+                                let distance = self.metric.distance(q, &self.features[neighbor]);
+                                if distance < best.distance {
+                                    best = Neighbor {
+                                        index: neighbor,
+                                        distance,
+                                    };
+                                    searcher.candidates.push(best);
+                                }
+                            }
                         }
-                        // Either way, add the new item.
-                        let candidate = Neighbor {
-                            index: neighbor as usize,
-                            distance,
-                        };
-                        searcher.nearest.insert(pos, candidate);
-                        searcher.candidates.push(candidate);
+                    }
+                }
+                Layer::NonZero(layer) => {
+                    while let Some(Neighbor { index, .. }) = searcher.candidates.pop() {
+                        for neighbor in layer[index].get_neighbors() {
+                            let node_to_visit = layer[neighbor].zero_node;
+                            if searcher.seen.insert(node_to_visit) {
+                                let distance =
+                                    self.metric.distance(q, &self.features[node_to_visit]);
+                                if distance < best.distance {
+                                    best = Neighbor {
+                                        index: neighbor,
+                                        distance,
+                                    };
+                                    searcher.candidates.push(best);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            searcher.nearest[0] = best;
+            return;
+        }
+
+        match layer {
+            Layer::Zero => {
+                while let Some(Neighbor { index, .. }) = searcher.candidates.pop() {
+                    for neighbor in self.zero[index].get_neighbors() {
+                        if searcher.seen.insert(neighbor) {
+                            let distance = self.metric.distance(q, &self.features[neighbor]);
+                            Self::consider_candidate(searcher, neighbor, distance, cap);
+                        }
+                    }
+                }
+            }
+            Layer::NonZero(layer) => {
+                while let Some(Neighbor { index, .. }) = searcher.candidates.pop() {
+                    for neighbor in layer[index].get_neighbors() {
+                        let node_to_visit = layer[neighbor].zero_node;
+                        if searcher.seen.insert(node_to_visit) {
+                            let distance = self.metric.distance(q, &self.features[node_to_visit]);
+                            Self::consider_candidate(searcher, neighbor, distance, cap);
+                        }
                     }
                 }
             }
@@ -402,8 +454,8 @@ where
     /// Resets a searcher, but does not set the `cap` on the nearest neighbors.
     /// Must be passed the query element `q`.
     fn initialize_searcher(&self, q: &T, searcher: &mut Searcher<Met::Unit>) {
-        // Clear the searcher.
-        searcher.clear();
+        // Clear the searcher and prepare visited storage for the current graph size.
+        searcher.prepare(self.features.len());
         // Add the entry point.
         let entry_distance = self.metric.distance(q, self.entry_feature());
         let candidate = Neighbor {
